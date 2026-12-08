@@ -1,0 +1,2460 @@
+--[[ SRC POSTED ON 1337kaat
+REGULAR SHOT: F
+MOVING SHOT: T
+TOGGLE: V
+SPECTATE: N
+]] -- 
+
+
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local KEY = Enum.KeyCode.F
+local BINDING = "CurvedShotPositioning"
+
+local ACTIVE_RANGE = 90
+local PREFERRED_ANGLE = math.rad(35)
+local TURN_RATE = math.rad(235)
+local STEERING_LOOKAHEAD = 0.18 -- seconds of walking travel
+
+local ARRIVAL_TOLERANCE = 0.32 -- preferred radial error, in studs
+local CORRECTION_THRESHOLD = 0.70 -- maximum accepted radial error, in studs
+local STOP_SPEED = 0.35 -- horizontal studs per second
+local SETTLE_TIME = 0.09
+local OUTER_SETTLE_TIME = 0.15
+
+local STOP_RESPONSE = 0.025 -- seconds before movement release takes effect
+local STOP_DECELERATION = 260 -- estimated horizontal studs per second squared
+local MAX_RECOVERIES = 1
+local TIMEOUT = 14
+local CURVE_SAMPLES = 22
+local EPSILON = 1e-5
+
+local POWER_TO_DISTANCE = {
+	[75] = 55.97,
+	[80] = 61.53,
+	[85] = 68.10,
+}
+
+local TARGET_SIZE = Vector3.new(
+	3.632131576538086,
+	0.5587897300720215,
+	3.632131576538086
+)
+
+local state = "Idle"
+local attempt
+local rims = {}
+
+local function flat(vector)
+	return Vector3.new(vector.X, 0, vector.Z)
+end
+
+local function unitOr(vector, fallback)
+	return vector.Magnitude > EPSILON and vector.Unit or fallback
+end
+
+local function rotate(vector, angle)
+	local cosine, sine = math.cos(angle), math.sin(angle)
+	return Vector3.new(
+		vector.X * cosine - vector.Z * sine,
+		0,
+		vector.X * sine + vector.Z * cosine
+	)
+end
+
+local function angleBetween(from, to)
+	return math.atan2(from.X * to.Z - from.Z * to.X, from:Dot(to))
+end
+
+local function hasBall(character)
+	return character:FindFirstChild("Basketball") or character:FindFirstChild("Ball")
+end
+
+local function trackRim(instance)
+	if instance:IsA("BasePart") and instance.Size == TARGET_SIZE then
+		rims[instance] = true
+	end
+end
+
+Workspace.DescendantAdded:Connect(trackRim)
+Workspace.DescendantRemoving:Connect(function(instance)
+	rims[instance] = nil
+end)
+
+for _, instance in ipairs(Workspace:GetDescendants()) do
+	trackRim(instance)
+end
+
+local function nearestRim(position)
+	local best, bestDistance = nil, math.huge
+
+	for rim in pairs(rims) do
+		if rim.Size == TARGET_SIZE and rim:IsDescendantOf(Workspace) then
+			local distance = (flat(rim.Position) - position).Magnitude
+			if distance < bestDistance then
+				best, bestDistance = rim, distance
+			end
+		end
+	end
+
+	return best, bestDistance
+end
+
+local function initialHeading(humanoid, root, velocity)
+	local facing = unitOr(flat(root.CFrame.LookVector), Vector3.xAxis)
+	local move = flat(humanoid.MoveDirection)
+	local intent = facing
+
+	if move.Magnitude > EPSILON then
+		intent = rotate(facing, angleBetween(facing, move.Unit) * 0.8)
+	end
+
+	if velocity.Magnitude > EPSILON then
+		local weight = math.clamp(
+			velocity.Magnitude / math.max(1, humanoid.WalkSpeed * 0.5),
+			0,
+			1
+		)
+		intent = rotate(intent, angleBetween(intent, velocity.Unit) * weight)
+	end
+
+	return intent
+end
+
+-- Search near the closest radial point for a short Bézier curve that
+-- the character can enter from its current heading.
+local function planCurve(position, heading, center, radius, walkSpeed)
+	local radial = position - center
+	local side = radial.Magnitude < radius and 1 or -1
+	local nearestBearing = unitOr(radial, heading)
+	local turnRadius = walkSpeed / TURN_RATE
+	local reach = math.max(3 * turnRadius, math.abs(radial.Magnitude - radius) * 0.55)
+	local spread = math.min(math.rad(42), math.atan2(reach, radius))
+	local facingError = math.abs(angleBetween(heading, nearestBearing * side))
+	local angledPreference = math.clamp((facingError - math.rad(8)) / math.rad(37), 0, 1)
+	local best, bestScore = nil, math.huge
+
+	for _, offset in ipairs({ 0, -0.45, 0.45, -1, 1, -1.7, 1.7 }) do
+		local bearing = rotate(nearestBearing, offset * spread)
+		local destination = center + bearing * radius
+		local chord = (destination - position).Magnitude
+
+		if chord > EPSILON then
+			for _, angle in ipairs({ 0, -PREFERRED_ANGLE, PREFERRED_ANGLE }) do
+				local exit = rotate(bearing * side, angle)
+				local first = position + heading * math.min(chord * 0.65, chord * 0.31 + turnRadius)
+				local second = destination - exit * (chord * 0.33)
+				local points, distances = { position }, { 0 }
+				local length, turnCost = 0, 0
+				local previousDirection = heading
+
+				for sample = 1, CURVE_SAMPLES do
+					local t = sample / CURVE_SAMPLES
+					local u = 1 - t
+					local point = position * (u * u * u)
+						+ first * (3 * u * u * t)
+						+ second * (3 * u * t * t)
+						+ destination * (t * t * t)
+
+					local step = point - points[sample]
+					local stepLength = step.Magnitude
+					local direction = unitOr(step, previousDirection)
+					local turn = math.abs(angleBetween(previousDirection, direction))
+					local excess = math.max(0, turn - stepLength / turnRadius)
+
+					turnCost = turnCost + turn + 5 * excess
+					length = length + stepLength
+					points[sample + 1], distances[sample + 1] = point, length
+					previousDirection = direction
+				end
+
+				local angleCost = math.abs(math.abs(angle) / PREFERRED_ANGLE - angledPreference)
+				local score = length + math.abs(offset * spread) * radius * 0.23
+					+ turnRadius * (turnCost + 1.1 * angleCost)
+
+				if score < bestScore then
+					bestScore = score
+					best = {
+						points = points,
+						distances = distances,
+						length = length,
+						destination = destination,
+						exit = exit,
+						side = side,
+						segment = 1,
+						progress = 0,
+					}
+				end
+			end
+		end
+	end
+
+	return best
+end
+
+-- Project onto nearby forward segments, then aim farther along the curve.
+local function followCurve(path, position, lookahead)
+	local points, distances = path.points, path.distances
+	local closest = math.huge
+	local bestSegment, bestProgress = path.segment, path.progress
+
+	for segment = path.segment, math.min(path.segment + 4, CURVE_SAMPLES) do
+		local step = points[segment + 1] - points[segment]
+		local length = distances[segment + 1] - distances[segment]
+
+		if length > EPSILON then
+			local fraction = math.clamp(
+				(position - points[segment]):Dot(step) / (length * length),
+				0,
+				1
+			)
+			local gap = (position - (points[segment] + step * fraction)).Magnitude
+
+			if gap < closest then
+				closest = gap
+				bestSegment = segment
+				bestProgress = distances[segment] + fraction * length
+			end
+		end
+	end
+
+	path.segment = bestSegment
+	path.progress = math.max(path.progress, bestProgress)
+
+	local aimDistance = path.progress + lookahead
+	if aimDistance >= path.length then
+		return path.destination + path.exit * (aimDistance - path.length)
+	end
+
+	local segment = path.segment
+	while distances[segment + 1] < aimDistance do
+		segment = segment + 1
+	end
+
+	local legLength = distances[segment + 1] - distances[segment]
+	local fraction = (aimDistance - distances[segment]) / legLength
+	return points[segment]:Lerp(points[segment + 1], fraction)
+end
+
+local function finish(nextState)
+	if attempt then
+		RunService:UnbindFromRenderStep(BINDING)
+		if attempt.humanoid.Parent then
+			attempt.humanoid:Move(Vector3.zero, false)
+		end
+		attempt = nil
+	end
+
+	state = nextState
+end
+
+local function settle(current, position, velocity, stopDistance)
+	state = "Settling"
+	current.settledFor = 0
+	current.releasePosition = position
+	current.releaseDirection = unitOr(velocity, current.heading)
+	current.predictedStopDistance = stopDistance
+	current.humanoid:Move(Vector3.zero, false)
+end
+
+local function update(dt)
+	local current = attempt
+	local humanoid, root, rim = current.humanoid, current.root, current.rim
+
+	if player.Character ~= current.character or humanoid.Parent ~= current.character
+		or root.Parent ~= current.character or humanoid.Health <= 0 or humanoid.WalkSpeed <= 0
+		or not hasBall(current.character) or not rim:IsDescendantOf(Workspace)
+		or rim.Size ~= TARGET_SIZE or os.clock() - current.startedAt >= TIMEOUT
+	then
+		finish("Locked")
+		return
+	end
+
+	-- Run after Roblox's default controls while the assist owns movement and jump input.
+	humanoid.Jump = false
+
+	local position, velocity = flat(root.Position), flat(root.AssemblyLinearVelocity)
+	local center = flat(rim.Position)
+	local speed = velocity.Magnitude
+	local radialError = (position - center).Magnitude - current.radius
+	local grounded = humanoid.FloorMaterial ~= Enum.Material.Air
+
+	if state == "Settling" then
+		humanoid:Move(Vector3.zero, false)
+
+		if not grounded or speed > STOP_SPEED then
+			current.settledFor = 0
+			return
+		end
+
+		current.settledFor = current.settledFor + dt
+		local error = math.abs(radialError)
+		local waitTime = error <= ARRIVAL_TOLERANCE and SETTLE_TIME or OUTER_SETTLE_TIME
+
+		if current.settledFor < waitTime then
+			return
+		end
+
+		if error <= CORRECTION_THRESHOLD then
+			local canJump = humanoid:GetStateEnabled(Enum.HumanoidStateType.Jumping)
+			finish("Locked")
+			if canJump then
+				humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+			end
+		elseif current.recoveries < MAX_RECOVERIES then
+			current.recoveries = current.recoveries + 1
+
+			if current.predictedStopDistance > ARRIVAL_TOLERANCE then
+				-- Calibrate the recovery using the distance traveled after the last release.
+				local travel = (position - current.releasePosition):Dot(current.releaseDirection)
+				current.brakingScale = math.clamp(travel / current.predictedStopDistance, 0, 3)
+			end
+
+			current.heading = unitOr(flat(root.CFrame.LookVector), current.heading)
+			current.path = nil
+			state = "Walking"
+		else
+			finish("Locked")
+		end
+
+		return
+	end
+
+	local stopTime = current.brakingScale * (STOP_RESPONSE + speed / (2 * STOP_DECELERATION))
+	local stopOffset = velocity * stopTime
+	local stopDistance = stopOffset.Magnitude
+	local predictedRest = position + stopOffset
+	local restError = (predictedRest - center).Magnitude - current.radius
+
+	if not current.path then
+		if grounded and math.abs(radialError) <= CORRECTION_THRESHOLD
+			and math.abs(restError) <= CORRECTION_THRESHOLD
+		then
+			settle(current, position, velocity, stopDistance)
+			return
+		end
+
+		current.path = planCurve(position, current.heading, center, current.radius, humanoid.WalkSpeed)
+		current.pathCenter = center
+	end
+
+	local path = current.path
+	if not path then
+		settle(current, position, velocity, stopDistance)
+		return
+	end
+
+	if (center - current.pathCenter).Magnitude > ARRIVAL_TOLERANCE then
+		finish("Locked")
+		return
+	end
+
+	local lookahead = math.max(1.2, humanoid.WalkSpeed * STEERING_LOOKAHEAD)
+	local aim = followCurve(path, position, lookahead)
+	local remaining = path.length - path.progress
+	local pastEnd = (position - path.destination):Dot(path.exit) >= 0
+	local nearEnd = remaining <= lookahead + stopDistance
+
+	if nearEnd and grounded then
+		local predictedRemaining = -path.side * restError
+		local nextRest = predictedRest + velocity * math.min(dt, 0.05)
+		local nextRemaining = path.side * (current.radius - (nextRest - center).Magnitude)
+		local closing = nextRemaining < predictedRemaining
+		local stopThisFrame = predictedRemaining <= ARRIVAL_TOLERANCE
+			and (math.abs(predictedRemaining) <= math.abs(nextRemaining) or nextRemaining <= 0)
+
+		if (closing and stopThisFrame) or pastEnd then
+			settle(current, position, velocity, stopDistance)
+			return
+		end
+	end
+
+	local desired = unitOr(aim - position, path.exit)
+	local turn = angleBetween(current.heading, desired)
+	local turnLimit = TURN_RATE * math.min(dt, 0.05)
+	current.heading = rotate(current.heading, math.clamp(turn, -turnLimit, turnLimit))
+	humanoid:Move(current.heading, false)
+end
+
+local function start()
+	if state ~= "Idle" then
+		return
+	end
+
+	state = "Locked" -- consume the press even if a prerequisite is missing
+
+	local character = player.Character
+	if not character or not hasBall(character) then
+		return
+	end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	local values = character:FindFirstChild("E_V")
+	local power = values and values:FindFirstChild("Power")
+
+	if not humanoid or humanoid.Health <= 0 or humanoid.WalkSpeed <= 0
+		or not root or not root:IsA("BasePart") or not power
+	then
+		return
+	end
+
+	-- Read live power from the current character, including after respawn.
+	local radius = POWER_TO_DISTANCE[power.Value]
+	local rim, distance = nearestRim(flat(root.Position))
+	if not radius or not rim or distance > ACTIVE_RANGE then
+		return
+	end
+
+	attempt = {
+		character = character,
+		humanoid = humanoid,
+		root = root,
+		rim = rim,
+		radius = radius,
+		heading = initialHeading(humanoid, root, flat(root.AssemblyLinearVelocity)),
+		startedAt = os.clock(),
+		recoveries = 0,
+		brakingScale = 1,
+	}
+
+	state = "Walking"
+	RunService:BindToRenderStep(BINDING, Enum.RenderPriority.Input.Value + 1, update)
+end
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == KEY then
+		start()
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == KEY then
+		finish("Idle")
+	end
+end)
+
+UserInputService.WindowFocusReleased:Connect(function()
+	if state ~= "Idle" then
+		finish("Locked")
+	end
+end)
+
+UserInputService.WindowFocused:Connect(function()
+	if not UserInputService:IsKeyDown(KEY) then
+		finish("Idle")
+	end
+end)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- ============================================================================================================================
+-- MAIN AIMBOT
+task.spawn(function()
+    local Players = game:GetService("Players")
+    local UserInputService = game:GetService("UserInputService")
+    local RunService = game:GetService("RunService")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local CoreGui = game:GetService("CoreGui")
+    local TweenService = game:GetService("TweenService")
+    local Workspace = game:GetService("Workspace")
+
+    local camera = Workspace.CurrentCamera
+    local localPlayer = Players.LocalPlayer
+    local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+
+    local remotes = ReplicatedStorage:WaitForChild("Remotes")
+    local shootRemote = remotes:WaitForChild("Shoot")
+
+    getgenv().AUTO_JUMP_ACTIVE = false
+
+    local systemOn = false
+    local visualsOn = true
+    local shootKey = nil
+    local lockedRim = nil
+    local autoRim = nil
+    local toastGui = nil
+    local holdingF = false
+    local perfectThreshold = 1
+    local maxDistance = 90
+    local perfectColor = Color3.fromRGB(0, 255, 100)
+    local closeColor = Color3.fromRGB(0, 200, 80)
+    local perfectRange = 0.12
+    local velocityMultiplier = 2.0
+    local jumpVelocityThreshold = 2.2
+    local preventDoubleShot = true
+    local jumpWindow = 4.0
+    local jumpCooldown = 0.20
+
+    local TARGET_SIZE = Vector3.new(0.1401771456003189, 2.5614168643951416, 2.561417818069458)
+
+    local powerValue = 0
+
+    local function trackPower(char)
+        if not char then return end
+        task.spawn(function()
+            local ev = char:FindFirstChild("E_V") or char:WaitForChild("E_V", 10)
+            if not ev then return end
+            local power = ev:FindFirstChild("Power") or ev:WaitForChild("Power", 10)
+            if not power then return end
+            powerValue = power.Value
+            power:GetPropertyChangedSignal("Value"):Connect(function()
+                powerValue = power.Value
+            end)
+        end)
+    end
+
+    trackPower(character)
+    localPlayer.CharacterAdded:Connect(function(char)
+        character = char
+        trackPower(char)
+    end)
+
+    local perfectDistances = {
+        [75] = 55.68,
+        [80] = 62.25,
+        [85] = 68.80
+    }
+
+    local function getPerfectDistance()
+        return perfectDistances[powerValue]
+    end
+
+    local function hasBall()
+        local char = localPlayer.Character
+        if not char then return false end
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") and child.Name:lower():find("ball") then
+                return true
+            end
+        end
+        return false
+    end
+
+    local rimLockToast = nil
+
+    local function showRimLockToast(text)
+        if rimLockToast then
+            rimLockToast:Destroy()
+            rimLockToast = nil
+        end
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "RimLockToast"
+        gui.ResetOnSpawn = false
+        gui.Parent = CoreGui
+        rimLockToast = gui
+
+        local label = Instance.new("TextLabel")
+        label.AnchorPoint = Vector2.new(0.5, 0.5)
+        label.Position = UDim2.new(0.5, 0, 0.82, 0)
+        label.Size = UDim2.new(0, 280, 0, 32)
+        label.BackgroundTransparency = 1
+        label.Font = Enum.Font.GothamBold
+        label.TextSize = 22
+        label.TextColor3 = Color3.fromRGB(120, 255, 150)
+        label.Text = text
+        label.Parent = gui
+
+        task.delay(1.0, function()
+            if rimLockToast == gui then
+                gui:Destroy()
+                rimLockToast = nil
+            end
+        end)
+    end
+
+    local function showToast(text, color)
+        if toastGui and toastGui.Parent then
+            toastGui:Destroy()
+        end
+        local gui = Instance.new("ScreenGui")
+        gui.ResetOnSpawn = false
+        gui.Name = "PAYLOAD0_Toast"
+        gui.Parent = CoreGui
+        toastGui = gui
+
+        local label = Instance.new("TextLabel")
+        label.AnchorPoint = Vector2.new(0.5, 0.5)
+        label.Position = UDim2.new(0.5, 0, 0.9, 0)
+        label.Size = UDim2.new(0, 560, 0, 38)
+        label.BackgroundTransparency = 1
+        label.Font = Enum.Font.Code
+        label.TextSize = 26
+        label.TextColor3 = color or Color3.fromRGB(255, 255, 255)
+        label.Text = text
+        label.Parent = gui
+
+        task.delay(1.0, function()
+            if gui == toastGui then
+                gui:Destroy()
+                toastGui = nil
+            end
+        end)
+    end
+
+    local calibrateGui = nil
+
+    local function showCalibrateReminder()
+        if calibrateGui or shootKey or not hasBall() then return end
+
+        calibrateGui = Instance.new("ScreenGui")
+        calibrateGui.Name = "CalibrateReminder"
+        calibrateGui.ResetOnSpawn = false
+        calibrateGui.IgnoreGuiInset = true
+        calibrateGui.Parent = CoreGui
+
+        local frame = Instance.new("Frame")
+        frame.AnchorPoint = Vector2.new(0.5, 0.5)
+        frame.Position = UDim2.new(0.5, 0, 0.85, 0)
+        frame.Size = UDim2.new(0, 420, 0, 45)
+        frame.BackgroundTransparency = 0.25
+        frame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+        frame.BorderSizePixel = 0
+        frame.Parent = calibrateGui
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(80, 255, 120)
+        stroke.Thickness = 1.6
+        stroke.Parent = frame
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 10)
+        corner.Parent = frame
+
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Size = UDim2.fromScale(1, 1)
+        label.Font = Enum.Font.GothamMedium
+        label.TextSize = 22
+        label.TextColor3 = Color3.fromRGB(120, 255, 150)
+        label.Text = "Click once to calibrate your shot (key capture)."
+        label.Parent = frame
+
+        task.spawn(function()
+            while calibrateGui and not shootKey and hasBall() do
+                TweenService:Create(label, TweenInfo.new(0.6), {TextTransparency = 0.25}):Play()
+                task.wait(0.6)
+                TweenService:Create(label, TweenInfo.new(0.6), {TextTransparency = 0}):Play()
+                task.wait(0.6)
+            end
+        end)
+    end
+
+    local function hideCalibrateReminder()
+        if calibrateGui then
+            calibrateGui:Destroy()
+            calibrateGui = nil
+        end
+    end
+
+    task.spawn(function()
+        while task.wait(0.4) do
+            if not hasBall() or shootKey then
+                hideCalibrateReminder()
+            else
+                showCalibrateReminder()
+            end
+        end
+    end)
+
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if method == "FireServer" and self == shootRemote then
+            local args = {...}
+            if type(args[3]) == "string" and not shootKey then
+                shootKey = args[3]
+                getgenv().PAYLOAD0_SHOOTKEY = shootKey
+                hideCalibrateReminder()
+                showToast("Shoot key captured!", perfectColor)
+            end
+        end
+        return oldNamecall(self, ...)
+    end)
+
+    -- ========================
+    -- RIM COLLECTION (SIZE ONLY)
+    -- ========================
+    local rims = {}
+
+    local function isTargetRim(part)
+        return part:IsA("BasePart") and part.Size == TARGET_SIZE
+    end
+
+    Workspace.DescendantAdded:Connect(function(inst)
+        if isTargetRim(inst) then
+            table.insert(rims, inst)
+        end
+    end)
+
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        if isTargetRim(inst) then
+            table.insert(rims, inst)
+        end
+    end
+
+    Workspace.DescendantRemoving:Connect(function(inst)
+        for i, rim in ipairs(rims) do
+            if rim == inst then
+                table.remove(rims, i)
+                break
+            end
+        end
+        if lockedRim == inst then lockedRim = nil end
+        if autoRim == inst then autoRim = nil end
+    end)
+
+    local function findLolPart(rim)
+        if not rim or not rim:IsDescendantOf(Workspace) then return nil end
+        for _, child in ipairs(rim:GetChildren()) do
+            if child:IsA("BasePart") and child.Name == "Lol" then
+                return child
+            end
+        end
+        local parent = rim.Parent
+        if parent then
+            local lol = parent:FindFirstChild("Lol")
+            if lol and lol:IsA("BasePart") then
+                return lol
+            end
+        end
+        return nil
+    end
+
+    local function clearRimVisuals(rim)
+        if rim and rim:FindFirstChild("RimLockBillboard") then
+            rim.RimLockBillboard:Destroy()
+        end
+        if rim and rim:FindFirstChild("RimSelectionBox") then
+            rim.RimSelectionBox:Destroy()
+        end
+    end
+
+    local function showRimLocked(rim)
+        local billboard = Instance.new("BillboardGui")
+        billboard.Name = "RimLockBillboard"
+        billboard.Size = UDim2.fromOffset(100, 24)
+        billboard.AlwaysOnTop = true
+        billboard.LightInfluence = 0
+        billboard.StudsOffsetWorldSpace = Vector3.new(0, 1.5, 0)
+        billboard.Parent = rim
+
+        local label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Size = UDim2.fromScale(1, 1)
+        label.Font = Enum.Font.GothamBold
+        label.TextSize = 16
+        label.TextColor3 = Color3.fromRGB(120, 255, 150)
+        label.TextTransparency = 0
+        label.Text = "LOCKED"
+        label.Parent = billboard
+        billboard.Size = UDim2.fromOffset(85, 20)
+
+        local selection = Instance.new("SelectionBox")
+        selection.Name = "RimSelectionBox"
+        selection.Adornee = rim
+        selection.Color3 = Color3.fromRGB(120, 255, 150)
+        selection.LineThickness = 0.02
+        selection.SurfaceTransparency = 1
+        selection.Parent = rim
+
+        task.delay(1.0, function()
+            if not billboard.Parent then return end
+            local fadeInfo = TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+            local moveInfo = TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+            local popInfo = TweenInfo.new(0.15, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+
+            TweenService:Create(billboard, popInfo, {Size = UDim2.fromOffset(110, 28)}):Play()
+            task.wait(0.15)
+            TweenService:Create(billboard, moveInfo, {StudsOffsetWorldSpace = Vector3.new(0, 2.2, 0)}):Play()
+            TweenService:Create(label, fadeInfo, {TextTransparency = 1}):Play()
+            TweenService:Create(selection, fadeInfo, {LineThickness = 0}):Play()
+
+            task.delay(0.35, function()
+                if billboard.Parent == rim then billboard:Destroy() end
+                if selection.Parent == rim then selection:Destroy() end
+            end)
+        end)
+    end
+
+    local function setLockedRim(rim)
+        if lockedRim == rim then return end
+        if lockedRim then
+            clearRimVisuals(lockedRim)
+        end
+        lockedRim = rim
+        if lockedRim and lockedRim:IsDescendantOf(Workspace) then
+            showRimLocked(lockedRim)
+            showRimLockToast("LOCKED RIM")
+        else
+            showToast("Auto rim mode", Color3.fromRGB(180, 180, 180))
+        end
+    end
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+
+        if input.KeyCode == Enum.KeyCode.T then
+            if not holdingF then
+                holdingF = true
+                systemOn = true
+                getgenv().AUTO_JUMP_ACTIVE = true
+                showToast("✅ System ON (Hold F)", perfectColor)
+            end
+        elseif input.KeyCode == Enum.KeyCode.Y then
+            local mousePos = UserInputService:GetMouseLocation()
+            local best, bestDist = nil, 96
+
+            for _, rim in ipairs(rims) do
+                if rim:IsDescendantOf(Workspace) then
+                    local screenPos, onScreen = camera:WorldToViewportPoint(rim.Position)
+                    if onScreen then
+                        local dx = screenPos.X - mousePos.X
+                        local dy = screenPos.Y - mousePos.Y
+                        local dist = math.sqrt(dx * dx + dy * dy)
+                        if dist < bestDist then
+                            best, bestDist = rim, dist
+                        end
+                    end
+                end
+            end
+
+            if best then
+                if lockedRim == best then
+                    setLockedRim(nil)
+                else
+                    setLockedRim(best)
+                end
+            else
+                showToast("No hoop near cursor", Color3.fromRGB(255, 120, 120))
+            end
+        elseif input.KeyCode == Enum.KeyCode.O then
+            visualsOn = not visualsOn
+            showToast(visualsOn and "👁 Visuals ON" or "🙈 Visuals OFF",
+                visualsOn and perfectColor or Color3.fromRGB(255, 80, 80))
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if input.KeyCode == Enum.KeyCode.T and holdingF then
+            holdingF = false
+            systemOn = false
+            getgenv().AUTO_JUMP_ACTIVE = false
+            showToast("🚫 System OFF (F released)", Color3.fromRGB(255, 80, 80))
+        end
+    end)
+
+    -- Auto rim finder
+    task.spawn(function()
+        while task.wait(0.085) do
+            if lockedRim or not systemOn then continue end
+
+            local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not root then continue end
+
+            local best, bestDist = nil, 85
+            for _, rim in ipairs(rims) do
+                if rim:IsDescendantOf(Workspace) then
+                    local dist = (rim.Position - root.Position).Magnitude
+                    if dist < bestDist then
+                        local _, onScreen = camera:WorldToViewportPoint(rim.Position)
+                        if onScreen then
+                            best, bestDist = rim, dist
+                        end
+                    end
+                end
+            end
+            if best and best ~= autoRim then
+                autoRim = best
+            end
+        end
+    end)
+
+    local function getCurrentRim()
+        return lockedRim or autoRim
+    end
+
+    local lastMoveUpdate = 0
+    local cachedMove = Vector3.zero
+
+    local function getMoveOffset()
+        if tick() - lastMoveUpdate > 0.09 then
+            local humanoid = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+            local move = (humanoid and humanoid.MoveDirection) or Vector3.zero
+            cachedMove = Vector3.new(move.X * 1.5, 0, move.Z * 1.5)
+            lastMoveUpdate = tick()
+        end
+        return cachedMove
+    end
+
+    local function getHeightOffset(dist)
+        return Vector3.new(0, 43 + (dist / 15), 0)
+    end
+
+    local function horizontalDistance(a, b)
+        local dx = a.X - b.X
+        local dz = a.Z - b.Z
+        return math.sqrt(dx * dx + dz * dz)
+    end
+
+    local function getTargetPosition(rim)
+        local move = getMoveOffset()
+        local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not root then return rim.Position end
+        local dist = (root.Position - rim.Position).Magnitude
+        return rim.Position + getHeightOffset(dist) - move
+    end
+
+    local function tryShoot()
+        if not (systemOn and shootKey and hasBall()) then return end
+        local rim = getCurrentRim()
+        if not (rim and rim:IsDescendantOf(Workspace)) then return end
+
+        local char = localPlayer.Character
+        if not char then return end
+        local head = char:FindFirstChild("Head")
+        local primary = char.PrimaryPart
+        if not (head and primary) then return end
+
+        local targetPos = getTargetPosition(rim)
+        local direction = (targetPos - head.Position).Unit
+        local origin = primary.Position + direction * 4
+
+        shootRemote:FireServer(targetPos, origin, shootKey)
+    end
+
+    local glow = CoreGui:FindFirstChild("PerfectRangeGlow") or Instance.new("Highlight")
+    glow.Name = "PerfectRangeGlow"
+    glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    glow.FillTransparency = 0.25
+    glow.OutlineTransparency = 0
+    glow.Adornee = localPlayer.Character
+    glow.Parent = CoreGui
+    glow.Enabled = false
+
+    localPlayer.CharacterAdded:Connect(function(char)
+        task.wait(0.5)
+        glow.Adornee = char
+    end)
+
+    local hasShot = false
+    local lastJumpTime = 0
+    local canJumpAgain = true
+
+    local function resetShot()
+        hasShot = false
+    end
+
+    localPlayer.CharacterAdded:Connect(function()
+        task.wait(0.5)
+        resetShot()
+    end)
+
+    local function isInAir(humanoid)
+        if not humanoid then return false end
+        local state = humanoid:GetState()
+        return not (
+            state == Enum.HumanoidStateType.Running or
+            state == Enum.HumanoidStateType.RunningNoPhysics or
+            state == Enum.HumanoidStateType.Landed or
+            state == Enum.HumanoidStateType.Seated
+        )
+    end
+
+    RunService.RenderStepped:Connect(function(dt)
+        if not systemOn then
+            glow.Enabled = false
+            return
+        end
+
+        local char = localPlayer.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart"))
+        if not (humanoid and root) then
+            glow.Enabled = false
+            return
+        end
+
+        local rim = getCurrentRim()
+        if not rim or not rim:IsDescendantOf(Workspace) then
+            glow.Enabled = false
+            return
+        end
+
+        local lol = findLolPart(rim)
+        local rimPos = (lol and lol.Position) or rim.Position
+        local dist = horizontalDistance(root.Position, rimPos)
+
+        if dist > maxDistance then
+            glow.Enabled = false
+            return
+        end
+
+        local perfect = getPerfectDistance()
+        if not perfect then
+            glow.Enabled = false
+            return
+        end
+
+        local delta = dist - perfect
+        local absDelta = math.abs(delta)
+
+        if visualsOn then
+            if absDelta <= perfectRange then
+                glow.Enabled = true
+                glow.FillColor = perfectColor
+                glow.OutlineColor = perfectColor
+            elseif absDelta < perfectThreshold then
+                glow.Enabled = true
+                glow.FillColor = closeColor
+                glow.OutlineColor = closeColor
+            else
+                glow.Enabled = false
+            end
+        else
+            glow.Enabled = false
+        end
+
+        local velocity = root.AssemblyLinearVelocity or root.Velocity
+        local verticalSpeed = velocity.Y
+        local inAir = (verticalSpeed > jumpVelocityThreshold) or isInAir(humanoid)
+
+        if hasBall() and getgenv().AUTO_JUMP_ACTIVE and not inAir then
+            local shouldJump = (delta > 0) and (delta <= jumpWindow) and canJumpAgain
+            if shouldJump and (time() - lastJumpTime > jumpCooldown) then
+                humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+                lastJumpTime = time()
+                canJumpAgain = false
+            elseif delta > jumpWindow then
+                canJumpAgain = true
+            elseif delta < 0 then
+                canJumpAgain = false
+            end
+        else
+            canJumpAgain = (delta > jumpWindow)
+        end
+
+        if hasBall() and inAir and shootKey and not (preventDoubleShot and hasShot) then
+            local perfectDist = getPerfectDistance()
+            if not perfectDist then return end
+
+            local predictedPos = root.Position + velocity * dt
+            local predictedDist = horizontalDistance(predictedPos, rimPos)
+
+            if math.abs(predictedDist - perfectDist) <= (perfectRange * velocityMultiplier) then
+                tryShoot()
+                hasShot = true
+                return
+            end
+            if absDelta <= perfectRange then
+                tryShoot()
+                hasShot = true
+                return
+            end
+        end
+    end)
+
+    task.spawn(function()
+        local lastState
+        while task.wait(0.02) do
+            local humanoid = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                local state = humanoid:GetState()
+                if state ~= lastState then
+                    if state == Enum.HumanoidStateType.Landed or
+                       state == Enum.HumanoidStateType.Running or
+                       state == Enum.HumanoidStateType.Seated then
+                        resetShot()
+                    end
+                    lastState = state
+                end
+            end
+        end
+    end)
+end)
+
+-- ============================================================
+-- SECOND SYSTEM (Manual)
+-- ============================================================
+
+task.spawn(function()
+    local Players = game:GetService("Players")
+    local UserInputService = game:GetService("UserInputService")
+    local RunService = game:GetService("RunService")
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local CoreGui = game:GetService("CoreGui")
+    local Workspace = game:GetService("Workspace")
+
+    local camera = Workspace.CurrentCamera
+    local localPlayer = Players.LocalPlayer
+    local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+
+    local remotes = ReplicatedStorage:WaitForChild("Remotes")
+    local shootRemote = remotes:WaitForChild("Shoot")
+
+    getgenv().PAYLOAD0_SYSTEM_ACTIVE = true
+
+    local visualsOn = true
+    local shootKey = nil
+    local currentRim = nil
+    local toastGui = nil
+
+    local perfectDistances = {54.97, 61.53, 68.10}
+    local closeThreshold = 1
+    local maxDistance = 90
+    local pullStrength = 0.06
+    local pullSmoothing = 0.9
+    local perfectColor = Color3.fromRGB(0, 255, 100)
+    local closeColor = Color3.fromRGB(0, 200, 80)
+
+    local function hasBall()
+        local char = localPlayer.Character
+        if not char then return false end
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") and child.Name:lower():find("ball") then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function showToast(text, color)
+        if toastGui and toastGui.Parent then
+            toastGui:Destroy()
+        end
+        local gui = Instance.new("ScreenGui")
+        gui.ResetOnSpawn = false
+        gui.Parent = CoreGui
+        toastGui = gui
+
+        local label = Instance.new("TextLabel")
+        label.AnchorPoint = Vector2.new(0.5, 0.5)
+        label.BackgroundTransparency = 1
+        label.TextColor3 = color or Color3.fromRGB(255, 255, 255)
+        label.Font = Enum.Font.Code
+        label.TextSize = 26
+        label.Text = text
+        label.Position = UDim2.new(0.5, 0, 0.9, 0)
+        label.Parent = gui
+
+        task.spawn(function()
+            task.wait(1.2)
+            if gui == toastGui then
+                gui:Destroy()
+                toastGui = nil
+            end
+        end)
+    end
+
+    task.spawn(function()
+        while task.wait(0.1) do
+            local key = rawget(getgenv(), "PAYLOAD0_SHOOTKEY")
+            if type(key) == "string" then
+                shootKey = key
+                showToast("Shoot key linked (Manual)", perfectColor)
+                break
+            end
+        end
+    end)
+
+    local TARGET_SIZE = Vector3.new(3.632131576538086, 0.5587897300720215, 3.632131576538086)
+    local rims = {}
+
+    local function isTargetRim(part)
+        return part:IsA("BasePart") and part.Size == TARGET_SIZE
+    end
+
+    Workspace.DescendantAdded:Connect(function(inst)
+        if isTargetRim(inst) then
+            table.insert(rims, inst)
+        end
+    end)
+
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        if isTargetRim(inst) then
+            table.insert(rims, inst)
+        end
+    end
+
+    Workspace.DescendantRemoving:Connect(function(inst)
+        for i, rim in ipairs(rims) do
+            if rim == inst then
+                table.remove(rims, i)
+                break
+            end
+        end
+        if currentRim == inst then
+            currentRim = nil
+        end
+    end)
+
+    task.spawn(function()
+        while task.wait(0.1) do
+            if not getgenv().PAYLOAD0_SYSTEM_ACTIVE then continue end
+
+            local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not root then continue end
+
+            local best, bestDist = nil, 85
+            for _, rim in ipairs(rims) do
+                if rim:IsDescendantOf(Workspace) then
+                    local dist = (rim.Position - root.Position).Magnitude
+                    if dist < bestDist then
+                        local _, onScreen = camera:WorldToViewportPoint(rim.Position)
+                        if onScreen then
+                            best, bestDist = rim, dist
+                        end
+                    end
+                end
+            end
+            if best and best ~= currentRim then
+                currentRim = best
+            end
+        end
+    end)
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+
+        if input.KeyCode == Enum.KeyCode.O then
+            visualsOn = not visualsOn
+            showToast(visualsOn and "👁 Visuals ON" or "🙈 Visuals OFF",
+                visualsOn and perfectColor or Color3.fromRGB(255, 80, 80))
+        elseif input.KeyCode == Enum.KeyCode.V then
+            getgenv().PAYLOAD0_SYSTEM_ACTIVE = not getgenv().PAYLOAD0_SYSTEM_ACTIVE
+            showToast(
+                getgenv().PAYLOAD0_SYSTEM_ACTIVE and "✅ Manual System ON" or "🚫 Manual System OFF",
+                getgenv().PAYLOAD0_SYSTEM_ACTIVE and perfectColor or Color3.fromRGB(255, 80, 80)
+            )
+        end
+    end)
+
+    local lastMoveUpdate = 0
+    local cachedMove = Vector3.zero
+
+    local function getMoveOffset()
+        if tick() - lastMoveUpdate > 0.1 then
+            local humanoid = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
+            local move = (humanoid and humanoid.MoveDirection) or Vector3.zero
+            cachedMove = Vector3.new(move.X * 1.5, 0, move.Z * 1.5)
+            lastMoveUpdate = tick()
+        end
+        return cachedMove
+    end
+
+    local function getHeightOffset(dist)
+        return Vector3.new(0, 43 + (dist / 15), 0)
+    end
+
+    local function getTargetPosition(rim)
+        local move = getMoveOffset()
+        local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if not root then return rim.Position end
+        local dist = (root.Position - rim.Position).Magnitude
+        return rim.Position + getHeightOffset(dist) - move
+    end
+
+    local function tryShoot()
+        if not getgenv().PAYLOAD0_SYSTEM_ACTIVE then return end
+        if not (currentRim and currentRim:IsDescendantOf(Workspace)) then return end
+        if not shootKey then return end
+
+        local char = localPlayer.Character
+        if not char then return end
+        local head = char:FindFirstChild("Head")
+        local primary = char.PrimaryPart
+        if not (head and primary) then return end
+
+        local targetPos = getTargetPosition(currentRim)
+        local direction = (targetPos - head.Position).Unit
+        local origin = primary.Position + direction * 3.8
+        if origin.Y - primary.Position.Y < 4 then
+            origin = primary.Position + direction * 4
+        end
+
+        shootRemote:FireServer(targetPos, origin, shootKey)
+    end
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed or not getgenv().PAYLOAD0_SYSTEM_ACTIVE then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 and hasBall() then
+            if shootKey then
+                tryShoot()
+            end
+        end
+    end)
+
+    local glow = CoreGui:FindFirstChild("PerfectRangeGlow_Manual") or Instance.new("Highlight")
+    glow.Name = "PerfectRangeGlow_Manual"
+    glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    glow.FillTransparency = 0.25
+    glow.OutlineTransparency = 0
+    glow.Adornee = localPlayer.Character
+    glow.Parent = CoreGui
+    glow.Enabled = false
+
+    localPlayer.CharacterAdded:Connect(function(char)
+        task.wait(0.5)
+        glow.Adornee = char
+    end)
+
+    local keys = {W = false, A = false, S = false, D = false}
+
+    UserInputService.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if keys[input.KeyCode.Name] ~= nil then
+            keys[input.KeyCode.Name] = true
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input, gameProcessed)
+        if gameProcessed then return end
+        if keys[input.KeyCode.Name] ~= nil then
+            keys[input.KeyCode.Name] = false
+        end
+    end)
+
+    local function isStrafingOnly()
+        local count = 0
+        for _, pressed in pairs(keys) do
+            if pressed then count += 1 end
+        end
+        return count == 1 and (keys.A or keys.D)
+    end
+
+    local lolParts = {}
+    for _, inst in ipairs(Workspace:GetDescendants()) do
+        if inst:IsA("BasePart") and inst.Name == "Lol" and inst.Parent and inst.Parent.Name == "Rim" then
+            table.insert(lolParts, inst)
+        end
+    end
+
+    local function findClosestLol(pos)
+        local best, bestDist
+        for _, lol in ipairs(lolParts) do
+            if lol:IsDescendantOf(Workspace) then
+                local flatLol = Vector3.new(lol.Position.X, 0, lol.Position.Z)
+                local flatPos = Vector3.new(pos.X, 0, pos.Z)
+                local dist = (flatLol - flatPos).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestDist = lol, dist
+                end
+            end
+        end
+        return best, bestDist
+    end
+
+    local function getClosestPerfect(dist)
+        local best, bestDiff
+        for _, p in ipairs(perfectDistances) do
+            local diff = math.abs(p - dist)
+            if not bestDiff or diff < bestDiff then
+                best, bestDiff = p, diff
+            end
+        end
+        return best
+    end
+
+    local pullVelocity = Vector3.zero
+
+    RunService.RenderStepped:Connect(function()
+        if not getgenv().PAYLOAD0_SYSTEM_ACTIVE then
+            glow.Enabled = false
+            return
+        end
+
+        local char = localPlayer.Character
+        local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (humanoid and root) then return end
+
+        if not hasBall() then
+            glow.Enabled = false
+            return
+        end
+
+        local lol, dist = findClosestLol(root.Position)
+        if not lol or dist > maxDistance then
+            glow.Enabled = false
+            pullVelocity = Vector3.zero
+            return
+        end
+
+        local perfect = getClosestPerfect(dist)
+        local delta = dist - perfect
+        local absDelta = math.abs(delta)
+
+        local pull = Vector3.zero
+        if isStrafingOnly() and absDelta < closeThreshold then
+            local factor = (closeThreshold - absDelta) / closeThreshold
+            local toRim = Vector3.new(lol.Position.X, 0, lol.Position.Z) - Vector3.new(root.Position.X, 0, root.Position.Z)
+            local sign = math.sign(delta)
+            if sign > 0 then
+                local dir = -toRim.Unit
+                pull = dir * math.min(factor * pullStrength, pullStrength)
+            end
+        end
+
+        pullVelocity = pullVelocity * pullSmoothing + pull * (1 - pullSmoothing)
+        root.CFrame += Vector3.new(pullVelocity.X, 0, pullVelocity.Z)
+
+        if visualsOn then
+            glow.Enabled = true
+            if absDelta <= 0.10 then
+                glow.FillColor = perfectColor
+                glow.OutlineColor = perfectColor
+            elseif absDelta < closeThreshold then
+                glow.FillColor = closeColor
+                glow.OutlineColor = closeColor
+            else
+                glow.Enabled = false
+            end
+        else
+            glow.Enabled = false
+        end
+    end)
+end)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--// =====================================================================================
+--//  SPECTATOR HUD [v3.7 FULL + Keypad Overlay + Cursor Dot]  –  PLAYER-LEAVE FIX
+--// =====================================================================================
+
+local Players = game:GetService('Players')
+local ReplicatedStorage = game:GetService('ReplicatedStorage')
+local RunService = game:GetService('RunService')
+local UserInputService = game:GetService('UserInputService')
+local TweenService = game:GetService('TweenService')
+local CoreGui = game:GetService('CoreGui')
+local Camera = workspace.CurrentCamera
+
+local LP = Players.LocalPlayer
+local Root = ReplicatedStorage:FindFirstChild('ScreenWatch')
+
+--=== CONFIG ==============================================================
+local CFG = {
+    UIName = 'ForensicHUD_v3p7_Full',
+    LerpAlpha = 0.55,
+    UpdateHz = 10,
+    Match = { PosEPS = 5, AngEPSDot = 0.85 },
+    Color = {
+        Fg = Color3.fromRGB(230, 230, 230),
+        Soft = Color3.fromRGB(35, 35, 35),
+        Red = Color3.fromRGB(255, 60, 60),
+        White = Color3.fromRGB(255, 255, 255),
+        Pulse = Color3.fromRGB(60, 255, 60), -- green pulse
+    },
+    ListAnchor = UDim2.new(1, -20, 0.5, -90),
+    ListSize = UDim2.fromOffset(220, 180),
+    LabelWidth = 180,
+    ButtonSize = UDim2.fromOffset(28, 28),
+
+    KeypadPos = UDim2.new(0, 22, 1, -126),
+    KeySize = Vector2.new(36, 30),
+    KeyTweenDur = 0.07,
+    KeyActive = Color3.fromRGB(60, 255, 60),
+}
+
+--=== CLEANUP =============================================================
+local old = CoreGui:FindFirstChild(CFG.UIName)
+if old then
+    old:Destroy()
+end
+
+--=== GUI ROOT ============================================================
+local gui = Instance.new('ScreenGui')
+gui.Name, gui.IgnoreGuiInset, gui.ResetOnSpawn = CFG.UIName, true, false
+gui.Parent = CoreGui
+
+--=== SPECTATE CONTROL PANEL ==============================================
+local controlWrap = Instance.new('Frame')
+controlWrap.AnchorPoint = Vector2.new(1, 0.5)
+controlWrap.Position = UDim2.new(1, -22, 0.5, 0)
+controlWrap.Size = UDim2.fromOffset(280, 40)
+controlWrap.BackgroundTransparency = 1
+controlWrap.Visible = false
+controlWrap.Parent = gui
+
+local hlist = Instance.new('UIListLayout')
+hlist.FillDirection, hlist.HorizontalAlignment, hlist.VerticalAlignment =
+    Enum.FillDirection.Horizontal,
+    Enum.HorizontalAlignment.Center,
+    Enum.VerticalAlignment.Center
+hlist.Padding = UDim.new(0, 6)
+hlist.Parent = controlWrap
+
+local function makeButton(t)
+    local b = Instance.new('TextButton')
+    b.Size, b.BackgroundColor3, b.Text, b.TextColor3 =
+        CFG.ButtonSize, CFG.Color.Soft, t, CFG.Color.Fg
+    b.Font, b.TextSize = Enum.Font.GothamBold, 16
+    Instance.new('UICorner', b)
+    local s = Instance.new('UIStroke', b)
+    s.Thickness, s.Color = 1, Color3.fromRGB(80, 80, 80)
+    return b
+end
+
+local btnPrev = makeButton('◀')
+btnPrev.Parent = controlWrap
+local lbl = Instance.new('TextLabel')
+lbl.Size, lbl.BackgroundTransparency, lbl.TextColor3 =
+    UDim2.fromOffset(CFG.LabelWidth, 28), 1, CFG.Color.Fg
+lbl.Font, lbl.TextSize, lbl.Text = Enum.Font.GothamBold, 14, 'Watching: —'
+lbl.Parent = controlWrap
+local btnNext = makeButton('▶')
+btnNext.Parent = controlWrap
+
+--=== WATCHING LIST PANEL =================================================
+local namesPanel = Instance.new('Frame')
+namesPanel.AnchorPoint, namesPanel.Position, namesPanel.Size =
+    Vector2.new(1, 0.5), CFG.ListAnchor, CFG.ListSize
+namesPanel.BackgroundTransparency = 1
+namesPanel.Parent = gui
+
+local title = Instance.new('TextLabel')
+title.Size, title.Position, title.BackgroundTransparency =
+    UDim2.new(1, -12, 0, 24), UDim2.new(0, 6, 0, 6), 1
+title.Font, title.TextColor3, title.TextXAlignment, title.TextSize =
+    Enum.Font.GothamBold, CFG.Color.Fg, Enum.TextXAlignment.Left, 14
+title.Text = 'Viewers: 0'
+title.Parent = namesPanel
+
+local listHolder = Instance.new('ScrollingFrame')
+listHolder.Size, listHolder.Position, listHolder.BackgroundTransparency =
+    UDim2.new(1, -12, 1, -40), UDim2.new(0, 6, 0, 36), 1
+listHolder.BorderSizePixel, listHolder.ScrollBarThickness = 0, 6
+listHolder.CanvasSize = UDim2.new()
+listHolder.Parent = namesPanel
+
+local layout = Instance.new('UIListLayout')
+layout.Padding, layout.SortOrder = UDim.new(0, 6), Enum.SortOrder.LayoutOrder
+layout.Parent = listHolder
+layout:GetPropertyChangedSignal('AbsoluteContentSize'):Connect(function()
+    listHolder.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y)
+end)
+
+--=== KEYPAD HUD ==========================================================
+local keypad = Instance.new('Frame')
+keypad.Size, keypad.Position, keypad.BackgroundTransparency =
+    UDim2.fromOffset(200, 92), CFG.KeypadPos, 0.35
+keypad.BackgroundColor3, keypad.Visible = CFG.Color.Soft, false
+keypad.Parent = gui
+Instance.new('UICorner', keypad).CornerRadius = UDim.new(0, 8)
+
+local function makeKey(x, y, txt)
+    local k = Instance.new('TextLabel')
+    k.Size, k.Position =
+        UDim2.fromOffset(CFG.KeySize.X, CFG.KeySize.Y), UDim2.fromOffset(x, y)
+    k.BackgroundColor3, k.TextColor3, k.Font, k.TextSize, k.Text =
+        CFG.Color.Soft, CFG.Color.Fg, Enum.Font.GothamBold, 14, txt
+    k.Parent = keypad
+    Instance.new('UICorner', k).CornerRadius = UDim.new(0, 6)
+    return k
+end
+
+local keyW, keyA, keyS, keyD =
+    makeKey(82, 0, 'W'),
+    makeKey(40, 34, 'A'),
+    makeKey(82, 34, 'S'),
+    makeKey(124, 34, 'D')
+local mL, mM, mR =
+    makeKey(0, 68, 'L'), makeKey(82, 68, 'M'), makeKey(164, 68, 'R')
+local keyMap =
+    { W = keyW, A = keyA, S = keyS, D = keyD, Left = mL, Middle = mM, Right = mR }
+
+local function pulseKey(k, active)
+    TweenService:Create(
+        k,
+        TweenInfo.new(CFG.KeyTweenDur),
+        { BackgroundColor3 = active and CFG.KeyActive or CFG.Color.Soft }
+    ):Play()
+end
+
+--=== CURSOR DOT ==========================================================
+local dot = Instance.new('Frame')
+dot.Size, dot.AnchorPoint = UDim2.fromOffset(8, 8), Vector2.new(0.5, 0.5)
+dot.BackgroundColor3, dot.BackgroundTransparency, dot.Visible, dot.ZIndex =
+    CFG.Color.White, 0.1, false, 10
+dot.Parent = gui
+Instance.new('UICorner', dot).CornerRadius = UDim.new(1, 0)
+
+local flashCooldown = 0
+
+--=== HELPERS =============================================================
+local function getHRP(plr)
+    if not plr or not plr.Character then
+        return nil
+    end
+    return plr.Character:FindFirstChild('HumanoidRootPart')
+end
+local function nodeFor(p)
+    if not (Root and p) then
+        return nil
+    end
+    return Root:FindFirstChild(p.Name)
+end
+local function camVal(p)
+    local n = nodeFor(p)
+    if not n then
+        return nil
+    end
+    local c = n:FindFirstChild('Camera')
+    return c and c.Value
+end
+local function camMatch(a, b)
+    if not (a and b) then
+        return false
+    end
+    local d = (a.Position - b.Position).Magnitude
+    local posOk = d <= CFG.Match.PosEPS * (1 + d / 20)
+    return posOk and a.LookVector:Dot(b.LookVector) >= CFG.Match.AngEPSDot
+end
+
+--=== CORE STATE ==========================================================
+local spectating, currentTarget = false, nil
+local list, idx = {}, 0 -- list rebuilt on every toggle / next/prev
+local WatcherCache, prevList = {}, {}
+
+--=== PLAYER-LEAVE HANDLING ===============================================
+Players.PlayerRemoving:Connect(function(plr)
+    -- purge cache entry
+    if WatcherCache[plr] then
+        WatcherCache[plr] = nil
+    end
+
+    -- if we were watching the leaver → stop or switch
+    if currentTarget == plr then
+        -- find next alive player (or stop)
+        list = {} -- force rebuild
+        idx = 0
+        local nextAlive = closest()
+        if nextAlive then
+            watch(nextAlive)
+        else
+            resetSelf()
+        end
+    end
+end)
+
+--=== WATCHERS LIST =======================================================
+local function whoWatchingYou()
+    local now = tick()
+    local cached = WatcherCache[LP]
+    if cached and now - cached.t < 1 then
+        return cached.l
+    end
+
+    local arr, myCF = {}, camVal(LP)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and camMatch(camVal(p), myCF) then
+            table.insert(arr, p.Name)
+        end
+    end
+    table.sort(arr, function(a, b)
+        return a:lower() < b:lower()
+    end)
+    WatcherCache[LP] = { l = arr, t = now }
+    return arr
+end
+
+local function renderWatchingList(l)
+    if #l == #prevList then
+        local same = true
+        for i, v in ipairs(l) do
+            if v ~= prevList[i] then
+                same = false
+                break
+            end
+        end
+        if same then
+            return
+        end
+    end
+
+    title.Text = ('Viewers: %d'):format(#l)
+    for _, c in ipairs(listHolder:GetChildren()) do
+        if c:IsA('TextLabel') or c:IsA('Frame') then
+            c:Destroy()
+        end
+    end
+
+    for _, n in ipairs(l) do
+        local rowFrame = Instance.new('Frame')
+        rowFrame.Size, rowFrame.BackgroundTransparency =
+            UDim2.new(1, -4, 0, 22), 1
+        rowFrame.Parent = listHolder
+
+        local row = Instance.new('TextLabel')
+        row.Size, row.BackgroundTransparency, row.TextXAlignment =
+            UDim2.fromScale(1, 1), 1, Enum.TextXAlignment.Left
+        row.Font, row.TextColor3, row.TextSize, row.Text =
+            Enum.Font.GothamBold, CFG.Color.Fg, 13, '  • ' .. n
+        row.Parent = rowFrame
+
+        if not table.find(prevList, n) then
+            local glow = Instance.new('Frame')
+            glow.Size, glow.BackgroundColor3, glow.BackgroundTransparency =
+                UDim2.new(0, 0, 1, 0), CFG.Color.Pulse, 0.4
+            glow.BorderSizePixel, glow.ZIndex = 0, rowFrame.ZIndex - 1
+            glow.Parent = rowFrame
+            TweenService:Create(
+                glow,
+                TweenInfo.new(
+                    0.35,
+                    Enum.EasingStyle.Quad,
+                    Enum.EasingDirection.Out
+                ),
+                { Size = UDim2.new(1, 0, 1, 0) }
+            ):Play()
+            task.delay(0.45, function()
+                TweenService:Create(
+                    glow,
+                    TweenInfo.new(
+                        0.35,
+                        Enum.EasingStyle.Sine,
+                        Enum.EasingDirection.Out
+                    ),
+                    { BackgroundTransparency = 0.25 }
+                ):Play()
+            end)
+        end
+    end
+    prevList = l
+end
+
+task.spawn(function()
+    while task.wait(1 / CFG.UpdateHz) do
+        renderWatchingList(whoWatchingYou())
+    end
+end)
+
+--=== TARGET SYSTEM =======================================================
+local function sortedOthers()
+    local arr = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and p.Character and getHRP(p) then
+            table.insert(arr, p)
+        end
+    end
+    table.sort(arr, function(a, b)
+        local A, B, my = getHRP(a), getHRP(b), getHRP(LP)
+        if not (A and B and my) then
+            return a.Name < b.Name
+        end
+        return (A.Position - my.Position).Magnitude
+            < (B.Position - my.Position).Magnitude
+    end)
+    return arr
+end
+
+local function closest()
+    local myHRP = getHRP(LP)
+    if not myHRP then
+        return nil
+    end
+    local best, bestD
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP then
+            local hrp = getHRP(p)
+            if hrp then
+                local d = (hrp.Position - myHRP.Position).Magnitude
+                if not bestD or d < bestD then
+                    best, bestD = p, d
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function setLabelTarget(p)
+    lbl.Text = p and ('Watching: ' .. p.Name) or 'Watching: —'
+end
+local function setSpectateUIVisible(v)
+    controlWrap.Visible, keypad.Visible, dot.Visible = v, v, v
+end
+local function resetSelf()
+    local ch = LP.Character or LP.CharacterAdded:Wait()
+    local hum = ch:FindFirstChildWhichIsA('Humanoid')
+    if hum then
+        Camera.CameraType, Camera.CameraSubject = Enum.CameraType.Custom, hum
+    end
+    currentTarget, spectating = nil, false
+    setLabelTarget(nil)
+    setSpectateUIVisible(false)
+    dot.BackgroundColor3 = CFG.Color.White
+end
+
+local function watch(plr)
+    if not plr then
+        return
+    end
+    currentTarget, spectating = plr, true
+    Camera.CameraType = Enum.CameraType.Scriptable
+    setLabelTarget(plr)
+    setSpectateUIVisible(true)
+end
+
+local function nextTarget(delta)
+    -- ALWAYS rebuild the list – guarantees no dead players
+    list = sortedOthers()
+    if #list == 0 then
+        return
+    end
+
+    idx = idx + delta
+    if idx > #list then
+        idx = 1
+    elseif idx < 1 then
+        idx = #list
+    end
+    watch(list[idx])
+end
+
+btnNext.MouseButton1Click:Connect(function()
+    if spectating then
+        nextTarget(1)
+    end
+end)
+btnPrev.MouseButton1Click:Connect(function()
+    if spectating then
+        nextTarget(-1)
+    end
+end)
+
+--=== ONE-KEY TOGGLE (N) ==================================================
+UserInputService.InputBegan:Connect(function(i, gp)
+    if gp or i.KeyCode ~= Enum.KeyCode.N then
+        return
+    end
+    if spectating then
+        resetSelf()
+    else
+        list = sortedOthers()
+        if #list == 0 then
+            return
+        end
+        local c = closest() or list[1]
+        idx = table.find(list, c) or 1
+        watch(c)
+    end
+end)
+
+--=== CAMERA / KEYPAD / DOT LOOP ==========================================
+RunService.RenderStepped:Connect(function()
+    if not spectating or not currentTarget then
+        return
+    end
+
+    local node = nodeFor(currentTarget)
+    if not node then -- target node vanished (player left, etc.)
+        -- auto-switch to next alive player
+        nextTarget(1)
+        return
+    end
+
+    -- camera + FOV
+    local cam, fov =
+        node:FindFirstChild('Camera'), node:FindFirstChild('FieldOfView')
+    if cam and fov then
+        Camera.CFrame = Camera.CFrame:Lerp(cam.Value, CFG.LerpAlpha)
+        Camera.FieldOfView = fov.Value
+    end
+
+    -- keypad
+    for name, label in pairs(keyMap) do
+        local bv = node:FindFirstChild(name)
+        pulseKey(label, bv and bv.Value)
+    end
+
+    -- cursor dot
+    local m = node:FindFirstChild('MousePos')
+    if m and typeof(m.Value) == 'Vector3' then
+        local v = Camera:WorldToViewportPoint(m.Value)
+        dot.Visible = v.Z > 0
+        if v.Z > 0 then
+            dot.Position = UDim2.fromOffset(v.X, v.Y)
+        end
+    else
+        dot.Visible = false
+    end
+
+    -- flash green on any key press
+    local any = false
+    for name in pairs(keyMap) do
+        local bv = node:FindFirstChild(name)
+        if bv and bv.Value then
+            any = true
+            break
+        end
+    end
+    if any and tick() > flashCooldown then
+        TweenService
+            :Create(
+                dot,
+                TweenInfo.new(
+                    0.08,
+                    Enum.EasingStyle.Quad,
+                    Enum.EasingDirection.Out
+                ),
+                { BackgroundColor3 = CFG.Color.Pulse }
+            )
+            :Play()
+        task.delay(0.08, function()
+            if spectating and currentTarget then
+                TweenService:Create(
+                    dot,
+                    TweenInfo.new(0.2),
+                    { BackgroundColor3 = CFG.Color.White }
+                ):Play()
+            end
+        end)
+        flashCooldown = tick() + 0.12
+    end
+end)
+
+resetSelf()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+--=====================================================
+ -- ADMINS
+--=========================================================
+--[[
+Street Admins
+]]
+
+local Players     = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+
+
+local MOD_USERIDS = {
+1857012847, 
+24740966, 
+128871573, 
+2984726633, 
+270321619, 
+161289626, 
+520961284, 
+2986546527, 
+1440669, 
+92049571, 
+142320938, 
+4403919410, 
+4634995145, 
+86457346, 
+3263996659,
+
+}
+
+local FOLDER = "mod_avatars"
+
+local TEXT_JOINED  = "🚨 MOD JOINED THE SERVER"
+local TEXT_PRESENT = "🛡️ MOD CURRENTLY IN SERVER"
+
+-- colors
+local COLOR_JOINED  = Color3.fromRGB(255, 80, 80)   -- red
+local COLOR_PRESENT = Color3.fromRGB(80, 170, 255)  -- blue
+
+-- stack origin (top-right corner)
+local STACK_POSITION = UDim2.fromScale(0.98, 0.06)
+
+--========================================================--
+-- REQUIREMENTS
+--========================================================--
+
+local hui = gethui and gethui()
+assert(hui, "gethui() not supported")
+
+local asset = getsynasset or getcustomasset or error("No asset bridge")
+
+assert(writefile and isfile and delfile, "file funcs missing")
+assert(makefolder and isfolder, "folder funcs missing")
+
+if not isfolder(FOLDER) then
+    makefolder(FOLDER)
+end
+
+--========================================================--
+-- SAFE RE-EXEC
+--========================================================--
+
+if getgenv().MOD_STACK_HUD then
+    local old = getgenv().MOD_STACK_HUD
+    if old.gui then old.gui:Destroy() end
+end
+
+getgenv().MOD_STACK_HUD = { entries = {} }
+
+--========================================================--
+-- GUI ROOT
+--========================================================--
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ModStackHUD"
+gui.IgnoreGuiInset = true
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 1e9
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+gui.Parent = hui
+
+if syn and syn.protect_gui then
+    pcall(syn.protect_gui, gui)
+end
+
+getgenv().MOD_STACK_HUD.gui = gui
+
+local stack = Instance.new("Frame", gui)
+stack.AnchorPoint = Vector2.new(1, 0)
+stack.Position = STACK_POSITION
+stack.Size = UDim2.fromOffset(300, 600)
+stack.BackgroundTransparency = 1
+
+local layout = Instance.new("UIListLayout", stack)
+layout.Padding = UDim.new(0, 10)
+layout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+--========================================================--
+-- AVATAR DOWNLOAD (REAL PNG)
+--========================================================--
+
+local PNG_SIG = "\137PNG\r\n\26\n"
+
+local function avatarPath(userId)
+    return string.format("%s/%d.png", FOLDER, userId)
+end
+
+local function downloadAvatar(userId)
+    local api =
+        ("https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=%d&size=150x150&format=Png&isCircular=false")
+        :format(userId)
+
+    local response = HttpService:JSONDecode(game:HttpGet(api))
+    local imageUrl = response.data and response.data[1] and response.data[1].imageUrl
+    if not imageUrl then return nil end
+
+    local pngData = game:HttpGet(imageUrl)
+    if pngData:sub(1,8) ~= PNG_SIG then return nil end
+
+    local path = avatarPath(userId)
+    if isfile(path) then delfile(path) end
+    writefile(path, pngData)
+
+    return path
+end
+
+--========================================================--
+-- CREATE MOD ENTRY
+--========================================================--
+
+local function createEntry(player, joined)
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(260, 84)
+    frame.BackgroundColor3 = Color3.fromRGB(15,15,15)
+    frame.BorderSizePixel = 0
+    frame.Parent = stack
+
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0,12)
+
+    local stroke = Instance.new("UIStroke", frame)
+    stroke.Thickness = 2
+    stroke.Color = joined and COLOR_JOINED or COLOR_PRESENT
+
+    local avatar = Instance.new("ImageLabel", frame)
+    avatar.BackgroundTransparency = 1
+    avatar.Size = UDim2.fromOffset(56,56)
+    avatar.Position = UDim2.fromOffset(12,14)
+    avatar.ScaleType = Enum.ScaleType.Fit
+    avatar.ZIndex = 10
+
+    local text = Instance.new("TextLabel", frame)
+    text.BackgroundTransparency = 1
+    text.Position = UDim2.fromOffset(80,12)
+    text.Size = UDim2.new(1,-90,1,-24)
+    text.Font = Enum.Font.GothamBold
+    text.TextSize = 13
+    text.TextWrapped = true
+    text.TextXAlignment = Enum.TextXAlignment.Left
+    text.TextYAlignment = Enum.TextYAlignment.Top
+    text.TextColor3 = joined and COLOR_JOINED or COLOR_PRESENT
+    text.ZIndex = 10
+
+    local header = joined and TEXT_JOINED or TEXT_PRESENT
+    text.Text = string.format(
+        "%s\n@%s\n%s",
+        header,
+        player.Name,
+        player.DisplayName
+    )
+
+    -- avatar load
+    local path = downloadAvatar(player.UserId)
+    if path and isfile(path) then
+        task.wait()
+        local ok, id = pcall(asset, path)
+        if ok then
+            avatar.Image = id
+            task.wait()
+            avatar.Image = id
+        end
+    end
+
+    getgenv().MOD_STACK_HUD.entries[player.UserId] = frame
+end
+
+--========================================================--
+-- INITIAL SCAN
+--========================================================--
+
+for _, p in ipairs(Players:GetPlayers()) do
+    if table.find(MOD_USERIDS, p.UserId) then
+        createEntry(p, false)
+    end
+end
+
+--========================================================--
+-- EVENTS
+--========================================================--
+
+Players.PlayerAdded:Connect(function(p)
+    if table.find(MOD_USERIDS, p.UserId) then
+        createEntry(p, true)
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+    local entry = getgenv().MOD_STACK_HUD.entries[p.UserId]
+    if entry then
+        entry:Destroy()
+        getgenv().MOD_STACK_HUD.entries[p.UserId] = nil
+    end
+end)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- =================
+-- BLACK COURT LINES
+-- =================
+
+task.spawn(function()
+    --[[
+    Payload0 Arc Visualizer (One-Time Placement Edition)
+    Creates static, anchored arcs for each matching part once and never updates them.
+    Zero loops, zero runtime cost, no transparency toggles.
+    ]]
+
+    -- === SERVICES ===
+    local Players = game:GetService('Players')
+    local Workspace = game:GetService('Workspace')
+
+    -- === CONFIGURATION ===
+    local PERFECT_DISTANCES = { 55.97 }
+    local RING_ARC_DEGREES = 180
+    local DEGREE_STEP = 4
+    local DOT_MATERIAL = Enum.Material.Neon
+    local DOT_COLOR = Color3.fromRGB(0, 0, 0)
+    local LINK_THICKNESS = 0.25
+    local TARGET_SIZE =
+        Vector3.new(3.632131576538086, 0.5587897300720215, 3.632131576538086)
+    local HEIGHT_OFFSET = -18.259
+    local ARC_ADJUSTMENTS = { [1] = 12, [2] = -9, [3] = -27 }
+
+    -- === INTERNALS ===
+    local ArcFolder = Instance.new('Folder', Workspace)
+    ArcFolder.Name = 'Payload0_StaticArcs'
+
+    -- === HELPERS ===
+    local function isValidTarget(o)
+        return o:IsA('BasePart') and o.Size == TARGET_SIZE
+    end
+
+    local function createStaticArc(part, radius, extraDegrees)
+        local model = Instance.new('Model')
+        model.Name = 'Payload0_StaticArc_' .. part:GetDebugId()
+        model.Parent = ArcFolder
+
+        local forward = part.CFrame.LookVector
+        local right = part.CFrame.RightVector
+        local startDeg = -RING_ARC_DEGREES / 2 - extraDegrees
+        local endDeg = RING_ARC_DEGREES / 2 + extraDegrees
+
+        local points = {}
+        for deg = startDeg, endDeg, DEGREE_STEP do
+            local rad = math.rad(deg)
+            local offset = (forward * math.cos(rad) + right * math.sin(rad))
+                * radius
+            table.insert(
+                points,
+                part.Position
+                    + Vector3.new(offset.X, HEIGHT_OFFSET, offset.Z)
+            )
+        end
+
+        for i = 1, #points - 1 do
+            local a, b = points[i], points[i + 1]
+            local dist = (a - b).Magnitude
+            local link = Instance.new('Part')
+            link.Anchored = true
+            link.CanCollide = false
+            link.Material = DOT_MATERIAL
+            link.Color = DOT_COLOR
+            link.Transparency = 0
+            link.Size = Vector3.new(LINK_THICKNESS, LINK_THICKNESS, dist)
+            link.CFrame = CFrame.new(a, b) * CFrame.new(0, 0, -dist / 2)
+            link.Parent = model
+        end
+
+        return model
+    end
+
+    local function registerPart(part)
+        -- Skip if already has arcs
+        if
+            ArcFolder:FindFirstChild('Payload0_StaticArc_' .. part:GetDebugId())
+        then
+            return
+        end
+
+        for i, dist in ipairs(PERFECT_DISTANCES) do
+            local extra = ARC_ADJUSTMENTS[i] or 0
+            createStaticArc(part, dist, extra)
+        end
+    end
+
+    -- === INITIAL SCAN ===
+    for _, v in ipairs(Workspace:GetDescendants()) do
+        if isValidTarget(v) then
+            registerPart(v)
+        end
+    end
+
+    -- === AUTO REGISTER ON SPAWN ===
+    Workspace.DescendantAdded:Connect(function(o)
+        if isValidTarget(o) then
+            registerPart(o)
+        end
+    end)
+end)
